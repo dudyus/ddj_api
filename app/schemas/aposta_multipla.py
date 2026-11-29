@@ -1,5 +1,6 @@
+from decimal import Decimal
 from typing import List, Optional
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, field_validator
 
 
 class ItemMultiplaInput(BaseModel):
@@ -27,7 +28,7 @@ class ItemMultiplaInput(BaseModel):
 class CriarApostaMultipla(BaseModel):
     banca_id: int
     usuario_id: int
-    valor: float
+    valor: Decimal = Field(gt=0, max_digits=12, decimal_places=2)
     itens: List[ItemMultiplaInput]
 
     @field_validator("valor")

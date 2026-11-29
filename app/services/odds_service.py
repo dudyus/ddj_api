@@ -199,8 +199,11 @@ def buscar_odds(
             indice = _buscar_indice_real()
             chave = (_normalizar_time(nome_casa), _normalizar_time(nome_fora))
             if chave in indice:
-                return indice[chave]
+                return [{**item, "origem": "FONTE_EXTERNA"} for item in indice[chave]]
         except requests.RequestException:
             pass
 
-    return gerar_odds_mock(partida_id, exp_casa, exp_fora)
+    return [
+        {**item, "origem": "SIMULADA"}
+        for item in gerar_odds_mock(partida_id, exp_casa, exp_fora)
+    ]

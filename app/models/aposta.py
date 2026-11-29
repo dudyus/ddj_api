@@ -5,6 +5,7 @@ from sqlalchemy import (
     Integer,
     String,
     Numeric,
+    JSON,
     DateTime,
     ForeignKey,
     Enum
@@ -41,6 +42,8 @@ class Aposta(Base):
     odd = Column(Numeric(10, 2))
 
     valor = Column(Numeric(12, 2))
+
+    estimativa_registro = Column(JSON(none_as_null=True), nullable=True)
 
     lucro_prejuizo = Column(Numeric(12, 2))
 

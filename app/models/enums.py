@@ -8,11 +8,13 @@ class PerfilRiscoEnum(str, Enum):
 
 
 class TipoMovimentacaoEnum(str, Enum):
+    SALDO_INICIAL = "SALDO_INICIAL"
     DEPOSITO = "DEPOSITO"
     SAQUE = "SAQUE"
     ENTRADA_APOSTA = "ENTRADA_APOSTA"
     LUCRO = "LUCRO"
     PREJUIZO = "PREJUIZO"
+    CANCELAMENTO = "CANCELAMENTO"
 
 
 class ResultadoApostaEnum(str, Enum):
@@ -30,4 +32,13 @@ class RiscoRecomendacaoEnum(str, Enum):
 
 class StatusBancaEnum(str, Enum):
     ATIVA = "ATIVA"
+    ENCERRANDO = "ENCERRANDO"
     FECHADA = "FECHADA"
+
+
+class MotivoEncerramentoEnum(str, Enum):
+    META_ATINGIDA = "META_ATINGIDA"
+    LIMITE_PERDA = "LIMITE_PERDA"
+    SALDO_ESGOTADO = "SALDO_ESGOTADO"
+    LIMITE_PERDA_E_SALDO_ESGOTADO = "LIMITE_PERDA_E_SALDO_ESGOTADO"
+    MANUAL = "MANUAL"

@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import Column, Integer, String, Numeric, DateTime, ForeignKey, Enum
+from sqlalchemy import Column, Integer, String, Numeric, DateTime, ForeignKey, Enum, JSON
 from sqlalchemy.orm import relationship
 
 from app.database import Base
@@ -18,6 +18,7 @@ class ItemApostaMultipla(Base):
     tipo_aposta = Column(String(100), nullable=False)
     odd = Column(Numeric(10, 2), nullable=False)
 
+    estimativa_registro = Column(JSON(none_as_null=True), nullable=True)
     resultado = Column(
         Enum(ResultadoApostaEnum),
         default=ResultadoApostaEnum.PENDENTE,
@@ -40,6 +41,7 @@ class ApostaMultipla(Base):
 
     lucro_prejuizo = Column(Numeric(12, 2), nullable=True)
 
+    estimativa_registro = Column(JSON(none_as_null=True), nullable=True)
     resultado = Column(
         Enum(ResultadoApostaEnum),
         default=ResultadoApostaEnum.PENDENTE,

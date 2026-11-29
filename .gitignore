@@ -4,7 +4,26 @@ __pycache__/
 .idea/
 .vscode/
 .env
-.claude/
-claude/
-claude_output/
-claude_logs/
+
+# Dados locais e saídas de validação
+venv/
+.env.*
+!.env.example
+backups/
+*.dump
+*.backup
+*.sqlite
+*.sqlite3
+*.log
+*.pem
+*.key
+artifacts/
+.pytest_cache/
+
+# Configuração local de assistentes de desenvolvimento
+/AGENTS.md
+/CLAUDE.md
+/.claude/
+/.codex/
+/.cursor/
+/.github/copilot-instructions.md
