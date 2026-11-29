@@ -1,9 +1,11 @@
 import os
 import bcrypt
-from datetime import datetime
+from contextvars import ContextVar
+from datetime import datetime, timezone
 from typing import Optional
 
 from fastapi import FastAPI, HTTPException, Depends, Request
+from sqlalchemy.exc import IntegrityError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from jose import JWTError, jwt
@@ -14,7 +16,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-from app.database import SessionLocal
+from app.database import SessionLocal as _SessionLocal
 from app.models.usuario import Usuario
 from app.schemas.cadastro import Cadastro
 from app.schemas.login import Login
@@ -35,6 +37,7 @@ from app.models.enums import (
     ResultadoApostaEnum,
     TipoMovimentacaoEnum,
     PerfilRiscoEnum,
+    MotivoEncerramentoEnum,
 )
 from app.schemas.banca import CriarBanca, EditarBanca, MovimentarBanca
 from app.schemas.aposta import CriarAposta, ResultadoAposta
@@ -42,8 +45,10 @@ from app.schemas.aposta_multipla import CriarApostaMultipla, ResultadoApostaMult
 from app.schemas.usuario import EditarNome, EditarEmail, AlterarSenha, EditarFoto
 
 from app.services.football_data_service import buscar_partidas
-from app.services.importar_partidas_service import importar_partidas
-from app.services.recomendacao_service import recomendar
+from app.services.recomendacao_service import analisar_partida, projetar_gols
+from app.services.odds_service import buscar_odds
+from app.services.analise_comportamental import analisar_sessao
+from app.services.valor_esperado import comparar_sessao, estimar_selecao, registrar_multipla
 
 # ── JWT ────────────────────────────────────────────────────────────────────────
 JWT_SECRET = os.getenv("JWT_SECRET", "dev-secret-MUDE-EM-PRODUCAO")
@@ -100,6 +105,30 @@ app = FastAPI()
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
+# Retain the existing route style while ensuring request-scoped SQLAlchemy
+# sessions are released even when a handler raises an exception.
+_request_sessions: ContextVar[list | None] = ContextVar("request_sessions", default=None)
+
+
+def SessionLocal():
+    session = _SessionLocal()
+    sessions = _request_sessions.get()
+    if sessions is not None:
+        sessions.append(session)
+    return session
+
+
+@app.middleware("http")
+async def close_request_sessions(request: Request, call_next):
+    sessions = []
+    token = _request_sessions.set(sessions)
+    try:
+        return await call_next(request)
+    finally:
+        for session in sessions:
+            session.close()
+        _request_sessions.reset(token)
+
 ALLOWED_ORIGINS = os.getenv(
     "ALLOWED_ORIGINS", "http://localhost:3000"
 ).split(",")
@@ -136,18 +165,32 @@ def _exigir_dono_multipla(multipla: ApostaMultipla, usuario_logado: int) -> None
 
 # ── Serializers ────────────────────────────────────────────────────────────────
 def _serializar_banca(banca: Banca) -> dict:
+    comprometido = sum(
+        float(a.valor or 0) for a in banca.apostas
+        if a.resultado == ResultadoApostaEnum.PENDENTE
+    ) + sum(
+        float(m.valor or 0) for m in banca.apostas_multiplas
+        if m.resultado == ResultadoApostaEnum.PENDENTE
+    )
     ref = float(banca.saldo_referencia) if banca.saldo_referencia is not None else float(banca.saldo_inicial)
+    realizado = float(banca.saldo_atual) + comprometido - ref
     return {
         "id": banca.id,
         "usuario_id": banca.usuario_id,
         "saldo_inicial": float(banca.saldo_inicial),
         "saldo_atual": float(banca.saldo_atual),
         "saldo_referencia": ref,
+        "saldo_comprometido": round(comprometido, 2),
+        "saldo_total": round(float(banca.saldo_atual) + comprometido, 2),
+        "resultado_realizado": round(realizado, 2),
         "stop_loss": float(banca.stop_loss) if banca.stop_loss is not None else None,
         "meta_diaria": float(banca.meta_diaria) if banca.meta_diaria is not None else None,
         "status": banca.status.value if banca.status else None,
         "data_criacao": banca.data_criacao.isoformat() if banca.data_criacao else None,
         "data_fechamento": banca.data_fechamento.isoformat() if banca.data_fechamento else None,
+        "data_encerramento": banca.data_encerramento.isoformat() if banca.data_encerramento else None,
+        "motivo_encerramento": banca.motivo_encerramento.value if banca.motivo_encerramento else None,
+        "unidade_saldo": banca.unidade_saldo or "LEGADO_MONETARIO",
     }
 
 
@@ -166,14 +209,19 @@ def _serializar_aposta(aposta: Aposta) -> dict:
 
 
 def _status_banca(banca: Banca) -> dict:
-    ref = float(banca.saldo_referencia) if banca.saldo_referencia is not None else float(banca.saldo_inicial)
-    perf = float(banca.saldo_atual) - ref
+    dados = _serializar_banca(banca)
+    perf = dados["resultado_realizado"]
     ganho_alvo = float(banca.meta_diaria) if banca.meta_diaria is not None else None
     perda_limite = float(banca.stop_loss) if banca.stop_loss is not None else None
     return {
         "atingiu_meta": ganho_alvo is not None and perf >= ganho_alvo,
         "atingiu_stop": perda_limite is not None and perf <= -perda_limite,
-        "zerada": float(banca.saldo_atual) <= 0,
+        "zerada": float(banca.saldo_atual) <= 0 and dados["saldo_comprometido"] <= 0,
+        "saldo_disponivel_zerado": float(banca.saldo_atual) <= 0,
+        "saldo_comprometido": dados["saldo_comprometido"],
+        "resultado_realizado": perf,
+        "status": banca.status.value if banca.status else None,
+        "motivo_encerramento": banca.motivo_encerramento.value if banca.motivo_encerramento else None,
     }
 
 
@@ -203,11 +251,54 @@ def _serializar_multipla(m: ApostaMultipla) -> dict:
 
 
 def _derivar_resultado_multipla(itens: list[ItemApostaMultipla]) -> ResultadoApostaEnum:
-    if any(i.resultado == ResultadoApostaEnum.PERDIDA for i in itens):
+    ativos = [i for i in itens if i.resultado != ResultadoApostaEnum.CANCELADA]
+    if any(i.resultado == ResultadoApostaEnum.PERDIDA for i in ativos):
         return ResultadoApostaEnum.PERDIDA
-    if itens and all(i.resultado == ResultadoApostaEnum.GANHA for i in itens):
+    if not ativos:
+        return ResultadoApostaEnum.CANCELADA
+    if all(i.resultado == ResultadoApostaEnum.GANHA for i in ativos):
         return ResultadoApostaEnum.GANHA
     return ResultadoApostaEnum.PENDENTE
+
+
+def _pendencias_banca(banca: Banca) -> int:
+    return sum(a.resultado == ResultadoApostaEnum.PENDENTE for a in banca.apostas) + sum(
+        m.resultado == ResultadoApostaEnum.PENDENTE for m in banca.apostas_multiplas
+    )
+
+
+def _encerrar_se_sem_pendencias(banca: Banca) -> None:
+    if banca.status == StatusBancaEnum.ENCERRANDO and _pendencias_banca(banca) == 0:
+        banca.status = StatusBancaEnum.FECHADA
+        banca.data_fechamento = datetime.utcnow()
+
+
+def _iniciar_encerramento(banca: Banca, motivo: MotivoEncerramentoEnum) -> None:
+    if banca.status != StatusBancaEnum.ATIVA:
+        _encerrar_se_sem_pendencias(banca)
+        return
+    banca.status = StatusBancaEnum.ENCERRANDO
+    banca.data_encerramento = datetime.utcnow()
+    banca.motivo_encerramento = motivo
+    _encerrar_se_sem_pendencias(banca)
+
+
+def _atualizar_estado_banca(banca: Banca) -> None:
+    if banca.status == StatusBancaEnum.ATIVA:
+        dados = _serializar_banca(banca)
+        resultado = dados["resultado_realizado"]
+        saldo_esgotado = float(banca.saldo_atual) <= 0 and dados["saldo_comprometido"] <= 0
+        limite_atingido = banca.stop_loss is not None and resultado <= -float(banca.stop_loss)
+        if banca.meta_diaria is not None and resultado >= float(banca.meta_diaria):
+            _iniciar_encerramento(banca, MotivoEncerramentoEnum.META_ATINGIDA)
+        elif limite_atingido and saldo_esgotado:
+            _iniciar_encerramento(banca, MotivoEncerramentoEnum.LIMITE_PERDA_E_SALDO_ESGOTADO)
+        elif limite_atingido:
+            _iniciar_encerramento(banca, MotivoEncerramentoEnum.LIMITE_PERDA)
+        elif saldo_esgotado:
+            _iniciar_encerramento(banca, MotivoEncerramentoEnum.SALDO_ESGOTADO)
+    else:
+        _encerrar_se_sem_pendencias(banca)
 
 
 def _liquidar_multipla(db, multipla: ApostaMultipla, banca: Banca, novo: ResultadoApostaEnum) -> None:
@@ -217,33 +308,20 @@ def _liquidar_multipla(db, multipla: ApostaMultipla, banca: Banca, novo: Resulta
     valor = float(multipla.valor)
     odd = float(multipla.odd_total)
 
-    ref = float(banca.saldo_referencia) if banca.saldo_referencia is not None else float(banca.saldo_inicial)
-    if multipla.resultado == ResultadoApostaEnum.GANHA:
-        banca.saldo_atual = float(banca.saldo_atual) - valor * odd
-        banca.saldo_referencia = ref - valor
-    elif multipla.resultado == ResultadoApostaEnum.PERDIDA:
-        banca.saldo_referencia = ref - valor
-    elif multipla.resultado == ResultadoApostaEnum.CANCELADA:
-        banca.saldo_atual = float(banca.saldo_atual) - valor
-        banca.saldo_referencia = ref - valor
-
     if novo == ResultadoApostaEnum.GANHA:
         retorno = valor * odd
         banca.saldo_atual = float(banca.saldo_atual) + retorno
-        banca.saldo_referencia = float(banca.saldo_referencia) + valor
         multipla.lucro_prejuizo = retorno - valor
         mov = TipoMovimentacaoEnum.LUCRO
-        mov_valor = retorno
+        mov_valor = retorno - valor
     elif novo == ResultadoApostaEnum.PERDIDA:
-        banca.saldo_referencia = float(banca.saldo_referencia) + valor
         multipla.lucro_prejuizo = -valor
         mov = TipoMovimentacaoEnum.PREJUIZO
         mov_valor = valor
     elif novo == ResultadoApostaEnum.CANCELADA:
         banca.saldo_atual = float(banca.saldo_atual) + valor
-        banca.saldo_referencia = float(banca.saldo_referencia) + valor
         multipla.lucro_prejuizo = 0
-        mov = TipoMovimentacaoEnum.DEPOSITO
+        mov = TipoMovimentacaoEnum.CANCELAMENTO
         mov_valor = valor
     else:
         multipla.lucro_prejuizo = None
@@ -251,28 +329,17 @@ def _liquidar_multipla(db, multipla: ApostaMultipla, banca: Banca, novo: Resulta
         mov_valor = 0
 
     multipla.resultado = novo
-    db.commit()
-    db.refresh(multipla)
-    db.refresh(banca)
+    _atualizar_estado_banca(banca)
 
     if mov is not None:
         db.add(HistoricoBanca(
+            banca_id=banca.id,
             aposta_multipla_id=multipla.id,
             usuario_id=multipla.usuario_id,
             saldo=banca.saldo_atual,
             valor=mov_valor,
             tipo_movimentacao=mov,
         ))
-        db.commit()
-
-
-def _perfil_risco_usuario(db, usuario_id: Optional[int]) -> Optional[str]:
-    if usuario_id is None:
-        return None
-    usuario = db.get(Usuario, usuario_id)
-    if usuario and usuario.perfil_risco:
-        return usuario.perfil_risco.value
-    return None
 
 
 # ── Endpoints públicos ─────────────────────────────────────────────────────────
@@ -284,11 +351,6 @@ def home():
 @app.get("/partidas")
 def partidas():
     return buscar_partidas()
-
-
-@app.get("/importar")
-def importar():
-    return importar_partidas()
 
 
 @app.get("/perguntas")
@@ -306,52 +368,48 @@ def listar_perguntas():
 
 
 @app.get("/partidas/proximas")
-def partidas_proximas(limite: int = 10, usuario_id: Optional[int] = None):
-    db = SessionLocal()
-    perfil_risco = _perfil_risco_usuario(db, usuario_id)
-    partidas = (
-        db.query(Partida)
-        .filter(Partida.gols_casa.is_(None), Partida.data >= datetime.utcnow())
-        .order_by(Partida.data.asc())
-        .limit(limite)
-        .all()
-    )
-    resultado = []
-    for p in partidas:
-        casa = db.get(Time, p.time_casa_id)
-        fora = db.get(Time, p.time_fora_id)
-        rec = recomendar(db, p, perfil_risco)
-        resultado.append({
-            **_serializar_partida(p, casa.nome if casa else "Casa", fora.nome if fora else "Fora"),
-            "melhor_aposta": rec["melhor_aposta"],
-            "risco": rec["risco"],
-        })
-    return {"partidas": resultado}
+def partidas_proximas(limite: int = 10):
+    with SessionLocal() as db:
+        partidas = (
+            db.query(Partida)
+            .filter(Partida.gols_casa.is_(None), Partida.data >= datetime.utcnow())
+            .order_by(Partida.data.asc())
+            .limit(limite)
+            .all()
+        )
+        return {"partidas": [
+            _serializar_partida(p, p.time_casa.nome if p.time_casa else "Casa", p.time_fora.nome if p.time_fora else "Fora")
+            for p in partidas
+        ]}
 
 
 @app.get("/partidas/{partida_id}/odds")
 def odds_partida(partida_id: int):
-    db = SessionLocal()
-    p = db.get(Partida, partida_id)
-    if not p:
-        raise HTTPException(status_code=404, detail="Partida não encontrada")
-    casa = db.get(Time, p.time_casa_id)
-    fora = db.get(Time, p.time_fora_id)
-    rec = recomendar(db, p)
-    return {
-        "partida": _serializar_partida(p, casa.nome if casa else "Casa", fora.nome if fora else "Fora"),
-        "odds": rec["odds"],
-    }
+    with SessionLocal() as db:
+        p = db.get(Partida, partida_id)
+        if not p:
+            raise HTTPException(status_code=404, detail="Partida não encontrada")
+        casa = p.time_casa.nome if p.time_casa else "Casa"
+        fora = p.time_fora.nome if p.time_fora else "Fora"
+        _, _, exp_casa, exp_fora = projetar_gols(db, p)
+        return {
+            "partida": _serializar_partida(p, casa, fora),
+            "odds": buscar_odds(p.id, casa, fora, p.data, exp_casa, exp_fora),
+        }
 
 
-@app.get("/partidas/{partida_id}/recomendacao")
-def recomendacao_partida(partida_id: int, usuario_id: Optional[int] = None):
-    db = SessionLocal()
-    p = db.get(Partida, partida_id)
-    if not p:
-        raise HTTPException(status_code=404, detail="Partida não encontrada")
-    perfil_risco = _perfil_risco_usuario(db, usuario_id)
-    return recomendar(db, p, perfil_risco)
+@app.get("/partidas/{partida_id}/recomendacao", include_in_schema=False)
+@app.get("/partidas/{partida_id}/analise")
+def analise_partida(partida_id: int):
+    with SessionLocal() as db:
+        p = db.get(Partida, partida_id)
+        if not p:
+            raise HTTPException(status_code=404, detail="Partida não encontrada")
+        analise = analisar_partida(db, p)
+        return {
+            **analise,
+            "partida": _serializar_partida(p, analise["time_casa"], analise["time_fora"]),
+        }
 
 
 # ── Autenticação ───────────────────────────────────────────────────────────────
@@ -515,6 +573,8 @@ def deletar_usuario(
     usuario = db.get(Usuario, usuario_id)
     if not usuario:
         raise HTTPException(status_code=404, detail="Usuário não encontrado")
+    if db.query(Banca).filter(Banca.usuario_id == usuario_id).first():
+        raise HTTPException(status_code=409, detail="Carteiras e respectivos históricos não podem ser excluídos")
 
     db.query(HistoricoBanca).filter(HistoricoBanca.usuario_id == usuario_id).delete()
 
@@ -619,18 +679,19 @@ def banca_ativa(
     db = SessionLocal()
     banca = (
         db.query(Banca)
-        .filter(Banca.usuario_id == usuario_id, Banca.status == StatusBancaEnum.ATIVA)
+        .filter(Banca.usuario_id == usuario_id, Banca.status.in_([StatusBancaEnum.ATIVA, StatusBancaEnum.ENCERRANDO]))
         .order_by(Banca.id.desc())
         .first()
     )
     if not banca:
-        return {"banca": None}
+        return {"banca": None, "suporta_estimativa_registro": True}
 
     apostas = db.query(Aposta).filter(Aposta.banca_id == banca.id).order_by(Aposta.id.asc()).all()
     multiplas = db.query(ApostaMultipla).filter(ApostaMultipla.banca_id == banca.id).order_by(ApostaMultipla.id.asc()).all()
 
     return {
         "banca": _serializar_banca(banca),
+        "suporta_estimativa_registro": True,
         "apostas": [_serializar_aposta(a) for a in apostas],
         "multiplas": [_serializar_multipla(m) for m in multiplas],
         "flags": _status_banca(banca),
@@ -646,10 +707,18 @@ def criar_banca(
     db = SessionLocal()
     if dados.saldo_inicial <= 0:
         raise HTTPException(status_code=400, detail="Saldo inicial deve ser maior que 0")
-
-    for b in db.query(Banca).filter(Banca.usuario_id == dados.usuario_id, Banca.status == StatusBancaEnum.ATIVA).all():
-        b.status = StatusBancaEnum.FECHADA
-        b.data_fechamento = datetime.utcnow()
+    if dados.meta_diaria <= 0:
+        raise HTTPException(status_code=400, detail="Meta de ganho deve ser maior que 0")
+    if dados.stop_loss <= 0:
+        raise HTTPException(status_code=400, detail="Limite de perda deve ser maior que 0")
+    if dados.stop_loss > dados.saldo_inicial:
+        raise HTTPException(status_code=400, detail="Limite de perda não pode superar o saldo inicial")
+    aberta = db.query(Banca).filter(
+        Banca.usuario_id == dados.usuario_id,
+        Banca.status.in_([StatusBancaEnum.ATIVA, StatusBancaEnum.ENCERRANDO]),
+    ).with_for_update().first()
+    if aberta:
+        raise HTTPException(status_code=409, detail="Já existe uma carteira ativa ou em encerramento")
 
     banca = Banca(
         usuario_id=dados.usuario_id,
@@ -659,18 +728,24 @@ def criar_banca(
         stop_loss=dados.stop_loss,
         meta_diaria=dados.meta_diaria,
         status=StatusBancaEnum.ATIVA,
+        unidade_saldo="FICHAS",
     )
     db.add(banca)
-    db.commit()
-    db.refresh(banca)
+    db.flush()
 
     db.add(HistoricoBanca(
+        banca_id=banca.id,
         usuario_id=dados.usuario_id,
         saldo=banca.saldo_atual,
         valor=dados.saldo_inicial,
-        tipo_movimentacao=TipoMovimentacaoEnum.DEPOSITO,
+        tipo_movimentacao=TipoMovimentacaoEnum.SALDO_INICIAL,
     ))
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Já existe uma carteira ativa ou em encerramento")
+    db.refresh(banca)
     return {"banca": _serializar_banca(banca), "flags": _status_banca(banca)}
 
 
@@ -686,14 +761,7 @@ def editar_banca(
         raise HTTPException(status_code=404, detail="Banca não encontrada")
     _exigir_dono_banca(banca, usuario_logado)
 
-    if dados.meta_diaria is not None:
-        banca.meta_diaria = dados.meta_diaria
-    if dados.stop_loss is not None:
-        banca.stop_loss = dados.stop_loss
-
-    db.commit()
-    db.refresh(banca)
-    return {"banca": _serializar_banca(banca), "flags": _status_banca(banca)}
+    raise HTTPException(status_code=409, detail="Os limites da carteira não podem ser alterados após a criação")
 
 
 @app.post("/banca/{banca_id}/depositar")
@@ -707,25 +775,7 @@ def depositar_banca(
     if not banca:
         raise HTTPException(status_code=404, detail="Banca não encontrada")
     _exigir_dono_banca(banca, usuario_logado)
-    if banca.status != StatusBancaEnum.ATIVA:
-        raise HTTPException(status_code=400, detail="Banca não está ativa")
-    if dados.valor <= 0:
-        raise HTTPException(status_code=400, detail="Valor deve ser maior que 0")
-
-    banca.saldo_atual = float(banca.saldo_atual) + dados.valor
-    banca.saldo_referencia = float(banca.saldo_atual)
-    db.commit()
-    db.refresh(banca)
-
-    db.add(HistoricoBanca(
-        banca_id=banca_id,
-        usuario_id=banca.usuario_id,
-        saldo=banca.saldo_atual,
-        valor=dados.valor,
-        tipo_movimentacao=TipoMovimentacaoEnum.DEPOSITO,
-    ))
-    db.commit()
-    return {"banca": _serializar_banca(banca)}
+    raise HTTPException(status_code=409, detail="Depósitos não são permitidos em carteiras de fichas")
 
 
 @app.post("/banca/{banca_id}/sacar")
@@ -739,27 +789,7 @@ def sacar_banca(
     if not banca:
         raise HTTPException(status_code=404, detail="Banca não encontrada")
     _exigir_dono_banca(banca, usuario_logado)
-    if banca.status != StatusBancaEnum.ATIVA:
-        raise HTTPException(status_code=400, detail="Banca não está ativa")
-    if dados.valor <= 0:
-        raise HTTPException(status_code=400, detail="Valor deve ser maior que 0")
-    if dados.valor > float(banca.saldo_atual):
-        raise HTTPException(status_code=400, detail="Saldo insuficiente para saque")
-
-    banca.saldo_atual = float(banca.saldo_atual) - dados.valor
-    banca.saldo_referencia = float(banca.saldo_atual)
-    db.commit()
-    db.refresh(banca)
-
-    db.add(HistoricoBanca(
-        banca_id=banca_id,
-        usuario_id=banca.usuario_id,
-        saldo=banca.saldo_atual,
-        valor=dados.valor,
-        tipo_movimentacao=TipoMovimentacaoEnum.SAQUE,
-    ))
-    db.commit()
-    return {"banca": _serializar_banca(banca)}
+    raise HTTPException(status_code=409, detail="Saques não são permitidos em carteiras de fichas")
 
 
 @app.post("/banca/{banca_id}/fechar")
@@ -768,16 +798,15 @@ def fechar_banca(
     usuario_logado: int = Depends(_get_usuario_logado),
 ):
     db = SessionLocal()
-    banca = db.get(Banca, banca_id)
+    banca = db.query(Banca).filter(Banca.id == banca_id).with_for_update().first()
     if not banca:
         raise HTTPException(status_code=404, detail="Banca não encontrada")
     _exigir_dono_banca(banca, usuario_logado)
 
-    banca.status = StatusBancaEnum.FECHADA
-    banca.data_fechamento = datetime.utcnow()
+    _iniciar_encerramento(banca, MotivoEncerramentoEnum.MANUAL)
     db.commit()
     db.refresh(banca)
-    return {"banca": _serializar_banca(banca)}
+    return {"banca": _serializar_banca(banca), "flags": _status_banca(banca)}
 
 
 @app.get("/banca/historico/{usuario_id}")
@@ -799,6 +828,8 @@ def historico_bancas(
         apostas = db.query(Aposta).filter(Aposta.banca_id == banca.id).order_by(Aposta.id.asc()).all()
         multiplas = db.query(ApostaMultipla).filter(ApostaMultipla.banca_id == banca.id).order_by(ApostaMultipla.id.asc()).all()
 
+        movimentos = db.query(HistoricoBanca).filter(HistoricoBanca.banca_id == banca.id).all() if banca.unidade_saldo == "FICHAS" else []
+
         ganhas = (
             sum(1 for a in apostas if a.resultado == ResultadoApostaEnum.GANHA)
             + sum(1 for m in multiplas if m.resultado == ResultadoApostaEnum.GANHA)
@@ -810,20 +841,39 @@ def historico_bancas(
 
         ref = float(banca.saldo_referencia) if banca.saldo_referencia is not None else float(banca.saldo_inicial)
         perf = float(banca.saldo_atual) - ref
-        if banca.meta_diaria is not None and perf >= float(banca.meta_diaria):
+        if banca.motivo_encerramento == MotivoEncerramentoEnum.META_ATINGIDA:
             resultado_final = "Green"
-        elif banca.stop_loss is not None and perf <= -float(banca.stop_loss):
+        elif banca.motivo_encerramento in (
+            MotivoEncerramentoEnum.LIMITE_PERDA,
+            MotivoEncerramentoEnum.LIMITE_PERDA_E_SALDO_ESGOTADO,
+        ):
             resultado_final = "Red"
         else:
             resultado_final = "Fechada"
 
+        comparacao = comparar_sessao(banca, apostas, multiplas)
         resultado.append({
             **_serializar_banca(banca),
             "resultado_final": resultado_final,
             "apostas_ganhas": ganhas,
             "apostas_perdidas": perdidas,
-            "apostas": [_serializar_aposta(a) for a in apostas],
-            "multiplas": [_serializar_multipla(m) for m in multiplas],
+            "analise_comportamental": analisar_sessao(banca, apostas, multiplas, movimentos, comparacao),
+            "comparacao_retrospectiva": comparacao,
+            "apostas": [
+                {**_serializar_aposta(a), "estimativa_registro": a.estimativa_registro}
+                for a in apostas
+            ],
+            "multiplas": [
+                {
+                    **_serializar_multipla(m),
+                    "estimativa_registro": m.estimativa_registro,
+                    "itens": [
+                        {**_serializar_item(i), "estimativa_registro": i.estimativa_registro}
+                        for i in m.itens
+                    ],
+                }
+                for m in multiplas
+            ],
         })
 
     return {"historico": resultado}
@@ -837,17 +887,18 @@ def criar_aposta(
 ):
     _exigir_dono_usuario(dados.usuario_id, usuario_logado)
     db = SessionLocal()
-    banca = db.get(Banca, dados.banca_id)
+    banca = db.query(Banca).filter(Banca.id == dados.banca_id).with_for_update().first()
     if not banca:
         raise HTTPException(status_code=404, detail="Banca não encontrada")
     _exigir_dono_banca(banca, usuario_logado)
     if banca.status != StatusBancaEnum.ATIVA:
-        raise HTTPException(status_code=400, detail="Banca não está ativa")
+        raise HTTPException(status_code=409, detail="A carteira não aceita novas simulações")
     if dados.valor <= 0:
         raise HTTPException(status_code=400, detail="Valor da aposta inválido")
     if dados.valor > float(banca.saldo_atual):
         raise HTTPException(status_code=400, detail="Saldo insuficiente")
 
+    registro = datetime.now(timezone.utc)
     aposta = Aposta(
         banca_id=dados.banca_id,
         usuario_id=dados.usuario_id,
@@ -856,18 +907,19 @@ def criar_aposta(
         odd=dados.odd,
         valor=dados.valor,
         resultado=ResultadoApostaEnum.PENDENTE,
+        data=registro.replace(tzinfo=None),
     )
     db.add(aposta)
+    db.flush()
+    db.refresh(aposta, attribute_names=["odd", "valor"])
+    if banca.unidade_saldo == "FICHAS":
+        aposta.estimativa_registro = estimar_selecao(
+            db, aposta.partida_id, aposta.tipo_aposta, aposta.odd, registro, aposta.valor,
+        )
 
-    banca.saldo_atual = float(banca.saldo_atual) - dados.valor
-    ref = float(banca.saldo_referencia) if banca.saldo_referencia is not None else float(banca.saldo_inicial)
-    banca.saldo_referencia = ref - dados.valor
-
-    db.commit()
-    db.refresh(aposta)
-    db.refresh(banca)
-
+    banca.saldo_atual = float(banca.saldo_atual) - float(dados.valor)
     db.add(HistoricoBanca(
+        banca_id=banca.id,
         aposta_id=aposta.id,
         usuario_id=dados.usuario_id,
         saldo=banca.saldo_atual,
@@ -875,6 +927,8 @@ def criar_aposta(
         tipo_movimentacao=TipoMovimentacaoEnum.ENTRADA_APOSTA,
     ))
     db.commit()
+    db.refresh(aposta)
+    db.refresh(banca)
     return {"aposta": _serializar_aposta(aposta), "banca": _serializar_banca(banca), "flags": _status_banca(banca)}
 
 
@@ -885,50 +939,45 @@ def resultado_aposta(
     usuario_logado: int = Depends(_get_usuario_logado),
 ):
     db = SessionLocal()
-    aposta = db.get(Aposta, aposta_id)
+    aposta = db.query(Aposta).filter(Aposta.id == aposta_id).with_for_update().first()
     if not aposta:
         raise HTTPException(status_code=404, detail="Aposta não encontrada")
     _exigir_dono_aposta(aposta, usuario_logado)
 
-    banca = db.get(Banca, aposta.banca_id)
+    banca = db.query(Banca).filter(Banca.id == aposta.banca_id).with_for_update().first()
     if not banca:
         raise HTTPException(status_code=404, detail="Banca não encontrada")
+
+    if aposta.resultado != ResultadoApostaEnum.PENDENTE:
+        raise HTTPException(status_code=409, detail="Somente simulações pendentes podem ser liquidadas ou canceladas")
+    if banca.status == StatusBancaEnum.FECHADA:
+        raise HTTPException(status_code=409, detail="A carteira está fechada")
 
     try:
         novo = ResultadoApostaEnum(dados.resultado.upper())
     except ValueError:
         raise HTTPException(status_code=400, detail="Resultado inválido")
 
+    if novo == ResultadoApostaEnum.PENDENTE:
+        raise HTTPException(status_code=400, detail="O resultado precisa liquidar ou cancelar a simulação")
+
     valor = float(aposta.valor)
     odd = float(aposta.odd)
-    ref = float(banca.saldo_referencia) if banca.saldo_referencia is not None else float(banca.saldo_inicial)
-
-    if aposta.resultado == ResultadoApostaEnum.GANHA:
-        banca.saldo_atual = float(banca.saldo_atual) - valor * odd
-        banca.saldo_referencia = ref - valor
-    elif aposta.resultado == ResultadoApostaEnum.PERDIDA:
-        banca.saldo_referencia = ref - valor
-    elif aposta.resultado == ResultadoApostaEnum.CANCELADA:
-        banca.saldo_atual = float(banca.saldo_atual) - valor
-        banca.saldo_referencia = ref - valor
 
     if novo == ResultadoApostaEnum.GANHA:
         retorno = valor * odd
         banca.saldo_atual = float(banca.saldo_atual) + retorno
-        banca.saldo_referencia = float(banca.saldo_referencia) + valor
         aposta.lucro_prejuizo = retorno - valor
         mov = TipoMovimentacaoEnum.LUCRO
-        mov_valor = retorno
+        mov_valor = retorno - valor
     elif novo == ResultadoApostaEnum.PERDIDA:
-        banca.saldo_referencia = float(banca.saldo_referencia) + valor
         aposta.lucro_prejuizo = -valor
         mov = TipoMovimentacaoEnum.PREJUIZO
         mov_valor = valor
     elif novo == ResultadoApostaEnum.CANCELADA:
         banca.saldo_atual = float(banca.saldo_atual) + valor
-        banca.saldo_referencia = float(banca.saldo_referencia) + valor
         aposta.lucro_prejuizo = 0
-        mov = TipoMovimentacaoEnum.DEPOSITO
+        mov = TipoMovimentacaoEnum.CANCELAMENTO
         mov_valor = valor
     else:
         aposta.lucro_prejuizo = None
@@ -936,19 +985,20 @@ def resultado_aposta(
         mov_valor = 0
 
     aposta.resultado = novo
-    db.commit()
-    db.refresh(aposta)
-    db.refresh(banca)
+    _atualizar_estado_banca(banca)
 
     if mov is not None:
         db.add(HistoricoBanca(
+            banca_id=banca.id,
             aposta_id=aposta.id,
             usuario_id=aposta.usuario_id,
             saldo=banca.saldo_atual,
             valor=mov_valor,
             tipo_movimentacao=mov,
         ))
-        db.commit()
+    db.commit()
+    db.refresh(aposta)
+    db.refresh(banca)
 
     return {"aposta": _serializar_aposta(aposta), "banca": _serializar_banca(banca), "flags": _status_banca(banca)}
 
@@ -961,12 +1011,12 @@ def criar_aposta_multipla(
 ):
     _exigir_dono_usuario(dados.usuario_id, usuario_logado)
     db = SessionLocal()
-    banca = db.get(Banca, dados.banca_id)
+    banca = db.query(Banca).filter(Banca.id == dados.banca_id).with_for_update().first()
     if not banca:
         raise HTTPException(status_code=404, detail="Banca não encontrada")
     _exigir_dono_banca(banca, usuario_logado)
     if banca.status != StatusBancaEnum.ATIVA:
-        raise HTTPException(status_code=400, detail="Banca não está ativa")
+        raise HTTPException(status_code=409, detail="A carteira não aceita novas simulações")
     if dados.valor <= 0:
         raise HTTPException(status_code=400, detail="Valor da aposta inválido")
     if dados.valor > float(banca.saldo_atual):
@@ -982,33 +1032,45 @@ def criar_aposta_multipla(
         odd_total *= item.odd
     odd_total = round(odd_total, 2)
 
+    registro = datetime.now(timezone.utc)
     multipla = ApostaMultipla(
         banca_id=dados.banca_id,
         usuario_id=dados.usuario_id,
         valor=dados.valor,
         odd_total=odd_total,
         resultado=ResultadoApostaEnum.PENDENTE,
+        data=registro.replace(tzinfo=None),
     )
     db.add(multipla)
     db.flush()
 
-    for item in dados.itens:
-        db.add(ItemApostaMultipla(
+    fichas = banca.unidade_saldo == "FICHAS"
+    if fichas:
+        db.refresh(multipla, attribute_names=["odd_total", "valor"])
+        multipla.estimativa_registro = registrar_multipla(multipla.odd_total, multipla.valor, registro)
+
+    itens = [
+        ItemApostaMultipla(
             multipla_id=multipla.id,
             partida_id=item.partida_id,
             tipo_aposta=item.tipo_aposta,
             odd=item.odd,
-        ))
+        )
+        for item in dados.itens
+    ]
+    db.add_all(itens)
+    if fichas:
+        db.flush()
+        analises = {}
+        for item in itens:
+            db.refresh(item, attribute_names=["odd"])
+            item.estimativa_registro = estimar_selecao(
+                db, item.partida_id, item.tipo_aposta, item.odd, registro, analises=analises,
+            )
 
-    banca.saldo_atual = float(banca.saldo_atual) - dados.valor
-    ref = float(banca.saldo_referencia) if banca.saldo_referencia is not None else float(banca.saldo_inicial)
-    banca.saldo_referencia = ref - dados.valor
-
-    db.commit()
-    db.refresh(multipla)
-    db.refresh(banca)
-
+    banca.saldo_atual = float(banca.saldo_atual) - float(dados.valor)
     db.add(HistoricoBanca(
+        banca_id=banca.id,
         aposta_multipla_id=multipla.id,
         usuario_id=dados.usuario_id,
         saldo=banca.saldo_atual,
@@ -1016,6 +1078,8 @@ def criar_aposta_multipla(
         tipo_movimentacao=TipoMovimentacaoEnum.ENTRADA_APOSTA,
     ))
     db.commit()
+    db.refresh(multipla)
+    db.refresh(banca)
     return {"multipla": _serializar_multipla(multipla), "banca": _serializar_banca(banca), "flags": _status_banca(banca)}
 
 
@@ -1026,46 +1090,39 @@ def remover_item_multipla(
     usuario_logado: int = Depends(_get_usuario_logado),
 ):
     db = SessionLocal()
-    multipla = db.get(ApostaMultipla, multipla_id)
+    multipla = db.query(ApostaMultipla).filter(ApostaMultipla.id == multipla_id).with_for_update().first()
     if not multipla:
         raise HTTPException(status_code=404, detail="Aposta múltipla não encontrada")
     _exigir_dono_multipla(multipla, usuario_logado)
     if multipla.resultado != ResultadoApostaEnum.PENDENTE:
-        raise HTTPException(status_code=400, detail="Só é possível remover itens de múltiplas pendentes")
+        raise HTTPException(status_code=409, detail="Somente seleções de simulações pendentes podem ser canceladas")
 
     item = db.get(ItemApostaMultipla, item_id)
     if not item or item.multipla_id != multipla_id:
         raise HTTPException(status_code=404, detail="Item não encontrado nesta múltipla")
 
-    db.delete(item)
-    db.flush()
-    db.refresh(multipla)
-    banca = db.get(Banca, multipla.banca_id)
+    if item.resultado != ResultadoApostaEnum.PENDENTE:
+        raise HTTPException(status_code=409, detail="Somente seleções pendentes podem ser canceladas")
+    banca = db.query(Banca).filter(Banca.id == multipla.banca_id).with_for_update().first()
+    if not banca or banca.status == StatusBancaEnum.FECHADA:
+        raise HTTPException(status_code=409, detail="A carteira está fechada")
 
-    if len(multipla.itens) == 0:
-        multipla.resultado = ResultadoApostaEnum.CANCELADA
-        multipla.lucro_prejuizo = 0
-        banca.saldo_atual = float(banca.saldo_atual) + float(multipla.valor)
-        banca.saldo_referencia = float(banca.saldo_referencia) + float(multipla.valor)
-        db.commit()
-        db.refresh(multipla)
-        db.refresh(banca)
-        db.add(HistoricoBanca(
-            aposta_multipla_id=multipla.id,
-            usuario_id=multipla.usuario_id,
-            saldo=banca.saldo_atual,
-            valor=multipla.valor,
-            tipo_movimentacao=TipoMovimentacaoEnum.DEPOSITO,
-        ))
-        db.commit()
+    item.resultado = ResultadoApostaEnum.CANCELADA
+    restantes = [i for i in multipla.itens if i.resultado != ResultadoApostaEnum.CANCELADA]
+    if restantes:
+        odd_total = 1.0
+        for selecao in restantes:
+            odd_total *= float(selecao.odd)
+        multipla.odd_total = round(odd_total, 2)
+        novo_resultado = _derivar_resultado_multipla(multipla.itens)
+        if novo_resultado != ResultadoApostaEnum.PENDENTE:
+            _liquidar_multipla(db, multipla, banca, novo_resultado)
     else:
-        nova_odd = 1.0
-        for i in multipla.itens:
-            nova_odd *= float(i.odd)
-        multipla.odd_total = round(nova_odd, 2)
-        db.commit()
-        db.refresh(multipla)
-        db.refresh(banca)
+        _liquidar_multipla(db, multipla, banca, ResultadoApostaEnum.CANCELADA)
+    _atualizar_estado_banca(banca)
+    db.commit()
+    db.refresh(multipla)
+    db.refresh(banca)
 
     return {"multipla": _serializar_multipla(multipla), "banca": _serializar_banca(banca), "flags": _status_banca(banca)}
 
@@ -1077,12 +1134,14 @@ def resultado_aposta_multipla(
     usuario_logado: int = Depends(_get_usuario_logado),
 ):
     db = SessionLocal()
-    multipla = db.get(ApostaMultipla, multipla_id)
+    multipla = db.query(ApostaMultipla).filter(ApostaMultipla.id == multipla_id).with_for_update().first()
     if not multipla:
         raise HTTPException(status_code=404, detail="Aposta múltipla não encontrada")
     _exigir_dono_multipla(multipla, usuario_logado)
+    if multipla.resultado != ResultadoApostaEnum.PENDENTE:
+        raise HTTPException(status_code=409, detail="Somente simulações pendentes podem ser canceladas")
 
-    banca = db.get(Banca, multipla.banca_id)
+    banca = db.query(Banca).filter(Banca.id == multipla.banca_id).with_for_update().first()
     if not banca:
         raise HTTPException(status_code=404, detail="Banca não encontrada")
 
@@ -1095,10 +1154,15 @@ def resultado_aposta_multipla(
             status_code=400,
             detail="Ganha/Perdida são definidos automaticamente pelo resultado das seleções",
         )
-    if multipla.resultado != ResultadoApostaEnum.PENDENTE:
-        raise HTTPException(status_code=400, detail="Só é possível cancelar múltiplas pendentes")
+    if banca.status == StatusBancaEnum.FECHADA:
+        raise HTTPException(status_code=409, detail="A carteira está fechada")
+    for item in multipla.itens:
+        if item.resultado == ResultadoApostaEnum.PENDENTE:
+            item.resultado = ResultadoApostaEnum.CANCELADA
 
     _liquidar_multipla(db, multipla, banca, novo)
+    _atualizar_estado_banca(banca)
+    db.commit()
     db.refresh(multipla)
     db.refresh(banca)
     return {"multipla": _serializar_multipla(multipla), "banca": _serializar_banca(banca), "flags": _status_banca(banca)}
@@ -1112,16 +1176,18 @@ def resultado_item_multipla(
     usuario_logado: int = Depends(_get_usuario_logado),
 ):
     db = SessionLocal()
-    multipla = db.get(ApostaMultipla, multipla_id)
+    multipla = db.query(ApostaMultipla).filter(ApostaMultipla.id == multipla_id).with_for_update().first()
     if not multipla:
         raise HTTPException(status_code=404, detail="Aposta múltipla não encontrada")
     _exigir_dono_multipla(multipla, usuario_logado)
+    if multipla.resultado != ResultadoApostaEnum.PENDENTE:
+        raise HTTPException(status_code=409, detail="A simulação múltipla já foi liquidada ou cancelada")
 
-    item = db.get(ItemApostaMultipla, item_id)
+    item = db.query(ItemApostaMultipla).filter(ItemApostaMultipla.id == item_id).with_for_update().first()
     if not item or item.multipla_id != multipla_id:
         raise HTTPException(status_code=404, detail="Item não encontrado nesta múltipla")
 
-    banca = db.get(Banca, multipla.banca_id)
+    banca = db.query(Banca).filter(Banca.id == multipla.banca_id).with_for_update().first()
     if not banca:
         raise HTTPException(status_code=404, detail="Banca não encontrada")
 
@@ -1129,15 +1195,18 @@ def resultado_item_multipla(
         novo_item = ResultadoApostaEnum(dados.resultado.upper())
     except ValueError:
         raise HTTPException(status_code=400, detail="Resultado inválido")
-    if novo_item == ResultadoApostaEnum.CANCELADA:
-        raise HTTPException(status_code=400, detail="Para cancelar uma seleção, remova o item da múltipla")
+    if novo_item not in (ResultadoApostaEnum.GANHA, ResultadoApostaEnum.PERDIDA):
+        raise HTTPException(status_code=400, detail="O resultado deve ser ganho ou perda; cancele a seleção para removê-la")
+    if item.resultado != ResultadoApostaEnum.PENDENTE:
+        raise HTTPException(status_code=409, detail="A seleção já foi liquidada ou cancelada")
+    if banca.status == StatusBancaEnum.FECHADA:
+        raise HTTPException(status_code=409, detail="A carteira está fechada")
 
     item.resultado = novo_item
-    db.commit()
-    db.refresh(multipla)
-
     novo_multipla = _derivar_resultado_multipla(multipla.itens)
     _liquidar_multipla(db, multipla, banca, novo_multipla)
+    _atualizar_estado_banca(banca)
+    db.commit()
     db.refresh(multipla)
     db.refresh(banca)
     return {"multipla": _serializar_multipla(multipla), "banca": _serializar_banca(banca), "flags": _status_banca(banca)}

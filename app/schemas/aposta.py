@@ -1,5 +1,6 @@
+from decimal import Decimal
 from typing import Optional
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, field_validator
 
 
 class CriarAposta(BaseModel):
@@ -8,7 +9,7 @@ class CriarAposta(BaseModel):
     partida_id: Optional[int] = None
     tipo_aposta: str
     odd: float
-    valor: float
+    valor: Decimal = Field(gt=0, max_digits=12, decimal_places=2)
 
     @field_validator("odd")
     @classmethod

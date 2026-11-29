@@ -3,20 +3,32 @@ from datetime import datetime
 from sqlalchemy import (
     Column,
     Integer,
+    String,
     Numeric,
     DateTime,
     ForeignKey,
-    Enum
+    Enum,
+    Index,
+    text,
 )
 
 from sqlalchemy.orm import relationship
 
 from app.database import Base
-from app.models.enums import StatusBancaEnum
+from app.models.enums import StatusBancaEnum, MotivoEncerramentoEnum
 
 
 class Banca(Base):
     __tablename__ = "banca"
+    __table_args__ = (
+        Index(
+            "uq_banca_usuario_sessao_aberta",
+            "usuario_id",
+            unique=True,
+            postgresql_where=text("status IN ('ATIVA', 'ENCERRANDO')"),
+            sqlite_where=text("status IN ('ATIVA', 'ENCERRANDO')"),
+        ),
+    )
 
     id = Column(Integer, primary_key=True)
 
@@ -45,6 +57,9 @@ class Banca(Base):
     )
 
     data_fechamento = Column(DateTime, nullable=True)
+    data_encerramento = Column(DateTime, nullable=True)
+    motivo_encerramento = Column(Enum(MotivoEncerramentoEnum), nullable=True)
+    unidade_saldo = Column(String(24), nullable=False, default="LEGADO_MONETARIO")
 
     usuario = relationship(
         "Usuario",
